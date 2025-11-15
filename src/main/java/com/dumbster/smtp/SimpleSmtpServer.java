@@ -1,8 +1,7 @@
 /*
  * Dumbster - a dummy SMTP server
- * Copyright 2016 Joachim Nicolay
  * Copyright 2004 Jason Paul Kitchen
- *
+ * 
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -17,234 +16,253 @@
  */
 package com.dumbster.smtp;
 
-import lombok.extern.slf4j.Slf4j;
-
-import java.io.IOException;
-import java.io.InputStreamReader;
-import java.io.OutputStreamWriter;
-import java.io.PrintWriter;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Iterator;
 import java.util.List;
-import java.util.Scanner;
-import java.util.regex.Pattern;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.io.PrintWriter;
+import java.io.IOException;
 
-/** Dummy SMTP server for testing purposes. */
-@Slf4j
-public final class SimpleSmtpServer implements AutoCloseable {
+/**
+ * Dummy SMTP server for testing purposes.
+ *
+ * @todo constructor allowing user to pass preinitialized ServerSocket
+ */
+public class SimpleSmtpServer implements Runnable {
+  /**
+   * Stores all of the email received since this instance started up.
+   */
+  private List receivedMail;
 
-	/** Default SMTP port is 25. */
-	public static final int DEFAULT_SMTP_PORT = 25;
+  /**
+   * Default SMTP port is 25.
+   */
+  public static final int DEFAULT_SMTP_PORT = 25;
 
-	/** pick any free port. */
-	public static final int AUTO_SMTP_PORT = 0;
+  /**
+   * Indicates whether this server is stopped or not.
+   */
+  private volatile boolean stopped = true;
 
-	/** When stopping wait this long for any still ongoing transmission */
-	private static final int STOP_TIMEOUT = 20000;
+  /**
+   * Handle to the server socket this server listens to.
+   */
+  private ServerSocket serverSocket;
 
-	private static final Pattern CRLF = Pattern.compile("\r\n");
+  /**
+   * Port the server listens on - set to the default SMTP port initially.
+   */
+  private int port = DEFAULT_SMTP_PORT;
 
-	/** Stores all of the email received since this instance started up. */
-	private final List<SmtpMessage> receivedMail;
+  /**
+   * Timeout listening on server socket.
+   */
+  private static final int TIMEOUT = 500;
 
-	/** The server socket this server listens to. */
-	private final ServerSocket serverSocket;
+  /**
+   * Constructor.
+   * @param port port number
+   */
+  public SimpleSmtpServer(int port) {
+    receivedMail = new ArrayList();
+    this.port = port;
+  }
 
-	/** Thread that does the work. */
-	private final Thread workerThread;
+  /**
+   * Main loop of the SMTP server.
+   */
+  public void run() {
+    stopped = false;
+    try {
+      try {
+        serverSocket = new ServerSocket(port);
+        serverSocket.setSoTimeout(TIMEOUT); // Block for maximum of 1.5 seconds
+      } finally {
+        synchronized (this) {
+          // Notify when server socket has been created
+          notifyAll();
+        }
+      }
 
-	/** Indicates the server thread that it should stop */
-	private volatile boolean stopped = false;
+      // Server: loop until stopped
+      while (!isStopped()) {
+        // Start server socket and listen for client connections
+        Socket socket = null;
+        try {
+          socket = serverSocket.accept();
+        } catch (Exception e) {
+          if (socket != null) {
+            socket.close();
+          }
+          continue; // Non-blocking socket timeout occurred: try accept() again
+        }
 
-	/**
-	 * Creates an instance of a started SimpleSmtpServer.
-	 *
-	 * @param port port number the server should listen to
-	 * @return a reference to the running SMTP server
-	 * @throws IOException when listening on the socket causes one
-	 */
-	public static SimpleSmtpServer start(int port) throws IOException {
-		return new SimpleSmtpServer(new ServerSocket(Math.max(port, 0)));
-	}
+        // Get the input and output streams
+        BufferedReader input = new BufferedReader(new InputStreamReader(socket.getInputStream()));
+        PrintWriter out = new PrintWriter(socket.getOutputStream());
 
-	/**
-	 * private constructor because factory method {@link #start(int)} better indicates that
-	 * the created server is already running
-	 * @param serverSocket socket to listen on
-	 */
-	private SimpleSmtpServer(ServerSocket serverSocket) {
-		this.receivedMail = new ArrayList<>();
-		this.serverSocket = serverSocket;
-		this.workerThread = new Thread(
-				new Runnable() {
-					@Override
-					public void run() {
-						performWork();
-					}
-				});
-		this.workerThread.start();
-	}
+        synchronized (this) {
+          /*
+           * We synchronize over the handle method and the list update because the client call completes inside
+           * the handle method and we have to prevent the client from reading the list until we've updated it.
+           * For higher concurrency, we could just change handle to return void and update the list inside the method
+           * to limit the duration that we hold the lock.
+           */
+          List msgs = handleTransaction(out, input);
+          receivedMail.addAll(msgs);
+        }
+        socket.close();
+      }
+    } catch (Exception e) {
+      /** @todo Should throw an appropriate exception here. */
+      e.printStackTrace();
+    } finally {
+      if (serverSocket != null) {
+        try {
+          serverSocket.close();
+        } catch (IOException e) {
+          e.printStackTrace();
+        }
+      }
+    }
+  }
 
-	/**
-	 * @return the port the server is listening on
-	 */
-	public int getPort() {
-		return serverSocket.getLocalPort();
-	}
+  /**
+   * Check if the server has been placed in a stopped state. Allows another thread to
+   * stop the server safely.
+   * @return true if the server has been sent a stop signal, false otherwise
+   */
+  public synchronized boolean isStopped() {
+    return stopped;
+  }
 
-	/**
-	 * @return list of {@link SmtpMessage}s received by since start up or last reset.
-	 */
-	public List<SmtpMessage> getReceivedEmails() {
-		synchronized (receivedMail) {
-			return Collections.unmodifiableList(new ArrayList<>(receivedMail));
-		}
-	}
+  /**
+   * Stops the server. Server is shutdown after processing of the current request is complete.
+   */
+  public synchronized void stop() {
+    // Mark us closed
+    stopped = true;
+    try {
+      // Kick the server accept loop
+      serverSocket.close();
+    } catch (IOException e) {
+      // Ignore
+    }
+  }
 
-	/**
-	 * forgets all received emails
-	 */
-	public void reset() {
-		synchronized (receivedMail) {
-			receivedMail.clear();
-		}
-	}
+  /**
+   * Handle an SMTP transaction, i.e. all activity between initial connect and QUIT command.
+   *
+   * @param out   output stream
+   * @param input input stream
+   * @return List of SmtpMessage
+   * @throws IOException
+   */
+  private List handleTransaction(PrintWriter out, BufferedReader input) throws IOException {
+    // Initialize the state machine
+    SmtpState smtpState = SmtpState.CONNECT;
+    SmtpRequest smtpRequest = new SmtpRequest(SmtpActionType.CONNECT, "", smtpState);
 
-	/**
-	 * Stops the server. Server is shutdown after processing of the current request is complete.
-	 */
-	public void stop() {
-		if (stopped) {
-			return;
-		}
-		// Mark us closed
-		stopped = true;
-		try {
-			// Kick the server accept loop
-			serverSocket.close();
-		} catch (IOException e) {
-			log.warn("trouble closing the server socket", e);
-		}
-		// and block until worker is finished
-		try {
-			workerThread.join(STOP_TIMEOUT);
-		} catch (InterruptedException e) {
-			log.warn("interrupted when waiting for worker thread to finish", e);
-		}
-	}
+    // Execute the connection request
+    SmtpResponse smtpResponse = smtpRequest.execute();
 
-	/**
-	 * synonym for {@link #stop()}
-	 */
-	@Override
-	public void close() {
-		stop();
-	}
+    // Send initial response
+    sendResponse(out, smtpResponse);
+    smtpState = smtpResponse.getNextState();
 
-	/**
-	 * Main loop of the SMTP server.
-	 */
-	private void performWork() {
-		try {
-			// Server: loop until stopped
-			while (!stopped) {
-				// Start server socket and listen for client connections
-				//noinspection resource
-				try (Socket socket = serverSocket.accept();
-				     Scanner input = new Scanner(new InputStreamReader(socket.getInputStream(), StandardCharsets.ISO_8859_1)).useDelimiter(CRLF);
-				     PrintWriter out = new PrintWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.ISO_8859_1));) {
+    List msgList = new ArrayList();
+    SmtpMessage msg = new SmtpMessage();
 
-					synchronized (receivedMail) {
-						/*
-						 * We synchronize over the handle method and the list update because the client call completes inside
-						 * the handle method and we have to prevent the client from reading the list until we've updated it.
-						 */
-						receivedMail.addAll(handleTransaction(out, input));
-					}
-				}
-			}
-		} catch (Exception e) {
-			// SocketException expected when stopping the server
-			if (!stopped) {
-				log.error("hit exception when running server", e);
-				try {
-					serverSocket.close();
-				} catch (IOException ex) {
-					log.error("and one when closing the port", ex);
-				}
-			}
-		}
-	}
+    while (smtpState != SmtpState.CONNECT) {
+      String line = input.readLine();
 
-	/**
-	 * Handle an SMTP transaction, i.e. all activity between initial connect and QUIT command.
-	 *
-	 * @param out   output stream
-	 * @param input input stream
-	 * @return List of SmtpMessage
-	 * @throws IOException
-	 */
-	private static List<SmtpMessage> handleTransaction(PrintWriter out, Iterator<String> input) throws IOException {
-		// Initialize the state machine
-		SmtpState smtpState = SmtpState.CONNECT;
-		SmtpRequest smtpRequest = new SmtpRequest(SmtpActionType.CONNECT, "", smtpState);
+      if (line == null) {
+        break;
+      }
 
-		// Execute the connection request
-		SmtpResponse smtpResponse = smtpRequest.execute();
+      // Create request from client input and current state
+      SmtpRequest request = SmtpRequest.createRequest(line, smtpState);
+      // Execute request and create response object
+      SmtpResponse response = request.execute();
+      // Move to next internal state
+      smtpState = response.getNextState();
+      // Send reponse to client
+      sendResponse(out, response);
 
-		// Send initial response
-		sendResponse(out, smtpResponse);
-		smtpState = smtpResponse.getNextState();
+      // Store input in message
+      String params = request.getParams();
+      msg.store(response, params);
 
-		List<SmtpMessage> msgList = new ArrayList<>();
-		SmtpMessage msg = new SmtpMessage();
+      // If message reception is complete save it
+      if (smtpState == SmtpState.QUIT) {
+        msgList.add(msg);
+        msg = new SmtpMessage();
+      }
+    }
 
-		while (smtpState != SmtpState.CONNECT) {
-			String line = input.next();
+    return msgList;
+  }
 
-			if (line == null) {
-				break;
-			}
+  /**
+   * Send response to client.
+   * @param out socket output stream
+   * @param smtpResponse response object
+   */
+  private static void sendResponse(PrintWriter out, SmtpResponse smtpResponse) {
+    if (smtpResponse.getCode() > 0) {
+      int code = smtpResponse.getCode();
+      String message = smtpResponse.getMessage();
+      out.print(code + " " + message + "\r\n");
+      out.flush();
+    }
+  }
 
-			// Create request from client input and current state
-			SmtpRequest request = SmtpRequest.createRequest(line, smtpState);
-			// Execute request and create response object
-			SmtpResponse response = request.execute();
-			// Move to next internal state
-			smtpState = response.getNextState();
-			// Send response to client
-			sendResponse(out, response);
+  /**
+   * Get email received by this instance since start up.
+   * @return List of String
+   */
+  public synchronized Iterator getReceivedEmail() {
+    return receivedMail.iterator();
+  }
 
-			// Store input in message
-			String params = request.params;
-			msg.store(response, params);
+  /**
+   * Get the number of messages received.
+   * @return size of received email list
+   */
+  public synchronized int getReceivedEmailSize() {
+    return receivedMail.size();
+  }
 
-			// If message reception is complete save it
-			if (smtpState == SmtpState.QUIT) {
-				msgList.add(msg);
-				msg = new SmtpMessage();
-			}
-		}
+  /**
+   * Creates an instance of SimpleSmtpServer and starts it. Will listen on the default port.
+   * @return a reference to the SMTP server
+   */
+  public static SimpleSmtpServer start() {
+    return start(DEFAULT_SMTP_PORT);
+  }
 
-		return msgList;
-	}
+  /**
+   * Creates an instance of SimpleSmtpServer and starts it.
+   * @param port port number the server should listen to
+   * @return a reference to the SMTP server
+   */
+  public static SimpleSmtpServer start(int port) {
+    SimpleSmtpServer server = new SimpleSmtpServer(port);
+    Thread t = new Thread(server);
+    t.start();
+    
+    // Block until the server socket is created
+    synchronized (server) {
+      try {
+        server.wait();
+      } catch (InterruptedException e) {
+        // Ignore don't care.
+      }
+    }
+    return server;
+  }
 
-	/**
-	 * Send response to client.
-	 *
-	 * @param out          socket output stream
-	 * @param smtpResponse response object
-	 */
-	private static void sendResponse(PrintWriter out, SmtpResponse smtpResponse) {
-		if (smtpResponse.getCode() > 0) {
-			int code = smtpResponse.getCode();
-			String message = smtpResponse.getMessage();
-			out.print(code + " " + message + "\r\n");
-			out.flush();
-		}
-	}
 }

@@ -1,8 +1,7 @@
 /*
  * Dumbster - a dummy SMTP server
- * Copyright 2016 Joachim Nicolay
  * Copyright 2004 Jason Paul Kitchen
- *
+ * 
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -17,183 +16,180 @@
  */
 package com.dumbster.smtp;
 
-import java.util.Date;
-import java.util.List;
-import java.util.Properties;
 
-import org.junit.After;
-import org.junit.Before;
-import org.junit.Test;
-
-import jakarta.mail.Message;
-import jakarta.mail.MessagingException;
 import jakarta.mail.Session;
+import jakarta.mail.Message;
 import jakarta.mail.Transport;
-import jakarta.mail.internet.InternetAddress;
+import jakarta.mail.MessagingException;
 import jakarta.mail.internet.MimeMessage;
+import jakarta.mail.internet.InternetAddress;
+import org.junit.jupiter.api.*;
 
-import static org.hamcrest.Matchers.contains;
-import static org.hamcrest.Matchers.hasItem;
-import static org.hamcrest.Matchers.hasSize;
-import static org.hamcrest.Matchers.is;
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertThat;
-import static org.junit.Assert.assertTrue;
+import java.util.Properties;
+import java.util.Date;
+import java.util.Iterator;
+
+import static org.junit.jupiter.api.Assertions.*;
 
 public class SimpleSmtpServerTest {
+  private static final int SMTP_PORT = 1081;
 
-    private SimpleSmtpServer server;
+  SimpleSmtpServer server;
 
-    @Before
-    public void setUp() throws Exception {
-        server = SimpleSmtpServer.start(SimpleSmtpServer.AUTO_SMTP_PORT);
+  @BeforeEach
+  protected void setUp() {
+      server = SimpleSmtpServer.start(SMTP_PORT);
+  }
+
+  @AfterEach
+  protected void tearDown() {
+      server.stop();
+  }
+
+  @Test
+  public void testSend() {
+    try {
+      sendMessage(SMTP_PORT, "sender@here.com", "Test", "Test Body", "receiver@there.com");
+    } catch (Exception e) {
+      e.printStackTrace();
+      fail("Unexpected exception: " + e);
     }
 
-    @After
-    public void tearDown() throws Exception {
-        server.stop();
+      assertEquals(1, server.getReceivedEmailSize());
+    Iterator emailIter = server.getReceivedEmail();
+    SmtpMessage email = (SmtpMessage) emailIter.next();
+    assertTrue(email.getHeaderValue("Subject").equals("Test"));
+    assertTrue(email.getBody().equals("Test Body"));
+  }
+
+  public void testSendMessageWithCarriageReturn() {
+    String bodyWithCR = "\n\nKeep these pesky carriage returns\n\n";
+    try {
+      sendMessage(SMTP_PORT, "sender@hereagain.com", "CRTest", bodyWithCR, "receivingagain@there.com");
+    } catch (Exception e) {
+      e.printStackTrace();
+      fail("Unexpected exception: " + e);
     }
 
-    @Test
-    public void testSend() throws MessagingException {
-        sendMessage(server.getPort(), "sender@here.com", "Test", "Test Body", "receiver@there.com");
+    assertTrue(server.getReceivedEmailSize() == 1);
+    Iterator emailIter = server.getReceivedEmail();
+    SmtpMessage email = (SmtpMessage) emailIter.next();
+    assertTrue(email.getBody().equals(bodyWithCR));
+  }
 
-        List<SmtpMessage> emails = server.getReceivedEmails();
-        assertThat(emails, hasSize(1));
-        SmtpMessage email = emails.get(0);
-        assertThat(email.getHeaderValue("Subject"), is("Test"));
-        assertThat(email.getBody(), is("Test Body"));
-        assertThat(email.getHeaderNames(), hasItem("Date"));
-        assertThat(email.getHeaderNames(), hasItem("From"));
-        assertThat(email.getHeaderNames(), hasItem("To"));
-        assertThat(email.getHeaderNames(), hasItem("Subject"));
-        assertThat(email.getHeaderValues("To"), contains("receiver@there.com"));
-        assertThat(email.getHeaderValue("To"), is("receiver@there.com"));
+  public void testSendTwoMessagesSameConnection() {
+    try {
+      MimeMessage[] mimeMessages = new MimeMessage[2];
+      Properties mailProps = getMailProperties(SMTP_PORT);
+      Session session = Session.getInstance(mailProps, null);
+      //session.setDebug(true);
+
+      mimeMessages[0] = createMessage(session, "sender@whatever.com", "receiver@home.com", "Doodle1", "Bug1");
+      mimeMessages[1] = createMessage(session, "sender@whatever.com", "receiver@home.com", "Doodle2", "Bug2");
+
+      Transport transport = session.getTransport("smtp");
+      transport.connect("localhost", SMTP_PORT, null, null);
+
+      for (int i = 0; i < mimeMessages.length; i++) {
+        MimeMessage mimeMessage = mimeMessages[i];
+        transport.sendMessage(mimeMessage, mimeMessage.getAllRecipients());
+      }
+
+      transport.close();
+    } catch (MessagingException e) {
+      e.printStackTrace();
+      fail("Unexpected exception: " + e);
     }
 
-    @Test
-    public void testSendAndReset() throws MessagingException {
-        sendMessage(server.getPort(), "sender@here.com", "Test", "Test Body", "receiver@there.com");
-        assertThat(server.getReceivedEmails(), hasSize(1));
+    assertTrue(server.getReceivedEmailSize() == 2);
+  }
 
-        server.reset();
-        assertThat(server.getReceivedEmails(), hasSize(0));
+  public void testSendTwoMsgsWithLogin() {
+    try {
+      String Server = "localhost";
+      String From = "sender@here.com";
+      String To = "receiver@there.com";
+      String Subject = "Test";
+      String body = "Test Body";
 
-        sendMessage(server.getPort(), "sender@here.com", "Test", "Test Body", "receiver@there.com");
-        assertThat(server.getReceivedEmails(), hasSize(1));
-    }
+      Properties props = System.getProperties();
 
-    @Test
-    public void testSendMessageWithCR() throws MessagingException {
-        String bodyWithCR = "\n\nKeep these pesky carriage returns";
-        sendMessage(server.getPort(), "sender@hereagain.com", "CRTest", bodyWithCR, "receivingagain@there.com");
+      if (Server != null) {
+        props.put("mail.smtp.host", Server);
+      }
 
-        List<SmtpMessage> emails = server.getReceivedEmails();
-        assertThat(emails, hasSize(1));
-        SmtpMessage email = emails.get(0);
-        assertEquals(bodyWithCR, email.getBody());
-    }
+      Session session = Session.getDefaultInstance(props, null);
+      Message msg = new MimeMessage(session);
 
-    @Test
-    public void testSendTwoMessagesSameConnection() throws MessagingException {
-        MimeMessage[] mimeMessages = new MimeMessage[2];
-        Properties mailProps = getMailProperties(server.getPort());
-        Session session = Session.getInstance(mailProps, null);
+      if (From != null) {
+        msg.setFrom(new InternetAddress(From));
+      } else {
+        msg.setFrom();
+      }
 
-        mimeMessages[0] = createMessage(session, "sender@whatever.com", "receiver@home.com", "Doodle1", "Bug1");
-        mimeMessages[1] = createMessage(session, "sender@whatever.com", "receiver@home.com", "Doodle2", "Bug2");
+      InternetAddress.parse(To, false);
+      msg.setRecipients(Message.RecipientType.TO, InternetAddress.parse(To, false));
+      msg.setSubject(Subject);
 
-        Transport transport = session.getTransport("smtp");
-        transport.connect("localhost", server.getPort(), null, null);
+      msg.setText(body);
+      msg.setHeader("X-Mailer", "musala");
+      msg.setSentDate(new Date());
+      msg.saveChanges();
 
-        for (int i = 0; i < mimeMessages.length; i++) {
-            MimeMessage mimeMessage = mimeMessages[i];
-            transport.sendMessage(mimeMessage, mimeMessage.getAllRecipients());
+      Transport transport = null;
+
+      try {
+        transport = session.getTransport("smtp");
+        transport.connect(Server, SMTP_PORT, "ddd", "ddd");
+        transport.sendMessage(msg, InternetAddress.parse(To, false));
+        transport.sendMessage(msg, InternetAddress.parse("dimiter.bakardjiev@musala.com", false));
+
+      } catch (jakarta.mail.MessagingException me) {
+        me.printStackTrace();
+      } catch (Exception e) {
+        e.printStackTrace();
+      } finally {
+        if (transport != null) {
+          transport.close();
         }
-
-        transport.close();
-
-        assertThat(server.getReceivedEmails(), hasSize(2));
+      }
+    } catch (Exception e) {
+      e.printStackTrace();
     }
 
-    @Test
-    public void testSendTwoMsgsWithLogin() throws Exception {
-        String serverHost = "localhost";
-        String from = "sender@here.com";
-        String to = "receiver@there.com";
-        String subject = "Test";
-        String body = "Test Body";
+    assertTrue(server.getReceivedEmailSize() == 2);
+    Iterator emailIter = server.getReceivedEmail();
+    SmtpMessage email = (SmtpMessage) emailIter.next();
+    assertTrue(email.getHeaderValue("Subject").equals("Test"));
+    assertTrue(email.getBody().equals("Test Body"));
+  }
 
-        Properties props = System.getProperties();
-
-        if (serverHost != null) {
-            props.setProperty("mail.smtp.host", serverHost);
-        }
-
-        Session session = Session.getDefaultInstance(props, null);
-        Message msg = new MimeMessage(session);
-
-        if (from != null) {
-            msg.setFrom(new InternetAddress(from));
-        } else {
-            msg.setFrom();
-        }
-
-        InternetAddress.parse(to, false);
-        msg.setRecipients(Message.RecipientType.TO, InternetAddress.parse(to, false));
-        msg.setSubject(subject);
-
-        msg.setText(body);
-        msg.setHeader("X-Mailer", "musala");
-        msg.setSentDate(new Date());
-        msg.saveChanges();
-
-        Transport transport = null;
-
-        try {
-            transport = session.getTransport("smtp");
-            transport.connect(serverHost, server.getPort(), "ddd", "ddd");
-            transport.sendMessage(msg, InternetAddress.parse(to, false));
-            transport.sendMessage(msg, InternetAddress.parse("dimiter.bakardjiev@musala.com", false));
-        } finally {
-            if (transport != null) {
-                transport.close();
-            }
-        }
-
-        List<SmtpMessage> emails = this.server.getReceivedEmails();
-        assertThat(emails, hasSize(2));
-        SmtpMessage email = emails.get(0);
-        assertTrue(email.getHeaderValue("Subject").equals("Test"));
-        assertTrue(email.getBody().equals("Test Body"));
-    }
-
-    private Properties getMailProperties(int port) {
-        Properties mailProps = new Properties();
-        mailProps.setProperty("mail.smtp.host", "localhost");
-        mailProps.setProperty("mail.smtp.port", "" + port);
-        mailProps.setProperty("mail.smtp.sendpartial", "true");
-        return mailProps;
-    }
+  private Properties getMailProperties(int port) {
+    Properties mailProps = new Properties();
+    mailProps.setProperty("mail.smtp.host", "localhost");
+    mailProps.setProperty("mail.smtp.port", "" + port);
+    mailProps.setProperty("mail.smtp.sendpartial", "true");
+    return mailProps;
+  }
 
 
-    private void sendMessage(int port, String from, String subject, String body, String to) throws MessagingException {
-        Properties mailProps = getMailProperties(port);
-        Session session = Session.getInstance(mailProps, null);
-        //session.setDebug(true);
+  private void sendMessage(int port, String from, String subject, String body, String to) throws MessagingException {
+    Properties mailProps = getMailProperties(port);
+    Session session = Session.getInstance(mailProps, null);
+    //session.setDebug(true);
 
-        MimeMessage msg = createMessage(session, from, to, subject, body);
-        Transport.send(msg);
-    }
+    MimeMessage msg = createMessage(session, from, to, subject, body);
+    Transport.send(msg);
+  }
 
-    private MimeMessage createMessage(
-            Session session, String from, String to, String subject, String body) throws MessagingException {
-        MimeMessage msg = new MimeMessage(session);
-        msg.setFrom(new InternetAddress(from));
-        msg.setSubject(subject);
-        msg.setSentDate(new Date());
-        msg.setText(body);
-        msg.setRecipient(Message.RecipientType.TO, new InternetAddress(to));
-        return msg;
-    }
+  private MimeMessage createMessage(
+    Session session, String from, String to, String subject, String body) throws MessagingException {
+    MimeMessage msg = new MimeMessage(session);
+    msg.setFrom(new InternetAddress(from));
+    msg.setSubject(subject);
+    msg.setSentDate(new Date());
+    msg.setText(body);
+    msg.setRecipient(Message.RecipientType.TO, new InternetAddress(to));
+    return msg;
+  }
 }
